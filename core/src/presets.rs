@@ -398,7 +398,11 @@ pub fn resolve_profile(
             encode: if encode.crf > 0 && encode.height == 720 {
                 encode.clone()
             } else {
-                tiers.builtin_720p_t1.to_encode_cfg()
+                let mut cfg = tiers.builtin_720p_t1.to_encode_cfg();
+                if !encode.video_codec.is_empty() {
+                    cfg.video_codec = encode.video_codec.clone();
+                }
+                cfg
             },
             speed: if !fallback_speed.is_empty() && fallback_speed != BUILTIN_720P_SPEED {
                 fallback_speed.to_string()
@@ -413,7 +417,11 @@ pub fn resolve_profile(
             encode: if profile_mode == PROFILE_720P_T2 && encode.crf > 0 && encode.height == 720 {
                 encode.clone()
             } else {
-                tiers.builtin_720p_t2.to_encode_cfg()
+                let mut cfg = tiers.builtin_720p_t2.to_encode_cfg();
+                if !encode.video_codec.is_empty() {
+                    cfg.video_codec = encode.video_codec.clone();
+                }
+                cfg
             },
             speed: if profile_mode == PROFILE_720P_T2 && !fallback_speed.is_empty() && fallback_speed != BUILTIN_720P_SPEED {
                 fallback_speed.to_string()
@@ -428,7 +436,11 @@ pub fn resolve_profile(
             encode: if encode.crf > 0 && encode.height == 720 {
                 encode.clone()
             } else {
-                tiers.builtin_720p_t3.to_encode_cfg()
+                let mut cfg = tiers.builtin_720p_t3.to_encode_cfg();
+                if !encode.video_codec.is_empty() {
+                    cfg.video_codec = encode.video_codec.clone();
+                }
+                cfg
             },
             speed: if !fallback_speed.is_empty() && fallback_speed != BUILTIN_720P_SPEED {
                 fallback_speed.to_string()

@@ -168,6 +168,16 @@ pub fn build_export_plan(
         let _ = first;
     }
 
+    let hw_encoder_name = match cfg.video_codec.as_str() {
+        "h264_nvenc" => Some("NVIDIA NVENC"),
+        "h264_amf" => Some("AMD AMF"),
+        "h264_qsv" => Some("Intel QSV"),
+        _ => None,
+    };
+    if let Some(name) = hw_encoder_name {
+        warnings.push(format!("⚡ 已启用 {} 硬件加速极速转码", name));
+    }
+
     let mut segment_commands: Vec<Vec<String>> = Vec::new();
     let total = segments.len();
 
@@ -288,12 +298,30 @@ pub fn build_export_plan(
                 resolved.insert("scale".into(), scale_expr);
             }
 
-            let encoder = if cfg.video_codec == "libx264" || cfg.video_codec == "libx265" {
+            let encoder = if cfg.video_codec == "libx264"
+                || cfg.video_codec == "libx265"
+                || cfg.video_codec == "h264_nvenc"
+                || cfg.video_codec == "h264_amf"
+                || cfg.video_codec == "h264_qsv"
+            {
                 cfg.video_codec.clone()
             } else {
                 "libx264".into()
             };
-            let mut video_options: Vec<String> = vec!["-c:v".into(), encoder.clone(), "-preset".into(), speed.clone()];
+            let mut video_options: Vec<String> = vec!["-c:v".into(), encoder.clone()];
+            if encoder == "h264_nvenc" {
+                video_options.push("-preset".into());
+                video_options.push("p5".into());
+            } else if encoder == "h264_amf" {
+                video_options.push("-quality".into());
+                video_options.push("quality".into());
+            } else if encoder == "h264_qsv" {
+                video_options.push("-preset".into());
+                video_options.push("medium".into());
+            } else {
+                video_options.push("-preset".into());
+                video_options.push(speed.clone());
+            }
             let mut pairs: Vec<(&str, &str)> = vec![
                 ("-pix_fmt", "pix_fmt"),
                 ("-r", "fps"),
@@ -367,6 +395,25 @@ pub fn build_export_plan(
             if let Some(bps) = rate.video_bps {
                 video_options.push("-b:v".into());
                 video_options.push(bps.to_string());
+            } else if encoder == "h264_nvenc" {
+                video_options.push("-rc:v".into());
+                video_options.push("vbr".into());
+                video_options.push("-cq:v".into());
+                video_options.push(rate.crf.to_string());
+                video_options.push("-b:v".into());
+                video_options.push("0".into());
+            } else if encoder == "h264_amf" {
+                video_options.push("-rc".into());
+                video_options.push("cqp".into());
+                video_options.push("-qp_i".into());
+                video_options.push(rate.crf.to_string());
+                video_options.push("-qp_p".into());
+                video_options.push(rate.crf.to_string());
+                video_options.push("-b:v".into());
+                video_options.push("0".into());
+            } else if encoder == "h264_qsv" {
+                video_options.push("-global_quality".into());
+                video_options.push(rate.crf.to_string());
             } else {
                 video_options.push("-crf".into());
                 video_options.push(rate.crf.to_string());
@@ -839,5 +886,57 @@ mod tests {
         assert_eq!(value_after(&cmd, "-crf"), "28"); // 1080p 优质大片自动升级 T1 防马赛克 (CRF 28)
         assert_eq!(value_after(&cmd, "-maxrate"), "1100k");
         assert_eq!(value_after(&cmd, "-bufsize"), "2200k");
+    }
+
+    #[test]
+    fn gpu_encoders_generate_correct_rate_control_flags() {
+        // 1. NVIDIA NVENC (CRF mode)
+        let mut p_nvenc = project();
+        p_nvenc.output.profile_mode = "custom".into();
+        p_nvenc.output.match_source_bitrate = false;
+        p_nvenc.output.encode.rate_control = "crf".into();
+        p_nvenc.output.encode.video_codec = "h264_nvenc".into();
+        p_nvenc.output.encode.crf = 26;
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let mut rates = HashMap::new();
+        rates.insert("s1".into(), (info().video.video_bps, info().audio.audio_bps));
+        let plan_nvenc = build_export_plan(&p_nvenc, "out.mp4", "tmp", "ffmpeg", &infos, &rates).unwrap();
+        let cmd_nvenc = &plan_nvenc.segment_commands[0];
+        assert_eq!(value_after(cmd_nvenc, "-c:v"), "h264_nvenc");
+        assert_eq!(value_after(cmd_nvenc, "-preset"), "p5");
+        assert_eq!(value_after(cmd_nvenc, "-rc:v"), "vbr");
+        assert_eq!(value_after(cmd_nvenc, "-cq:v"), "26");
+        assert!(plan_nvenc.warnings.iter().any(|w| w.contains("NVIDIA NVENC")));
+
+        // 2. AMD AMF (CRF mode)
+        let mut p_amf = project();
+        p_amf.output.profile_mode = "custom".into();
+        p_amf.output.match_source_bitrate = false;
+        p_amf.output.encode.rate_control = "crf".into();
+        p_amf.output.encode.video_codec = "h264_amf".into();
+        p_amf.output.encode.crf = 27;
+        let plan_amf = build_export_plan(&p_amf, "out.mp4", "tmp", "ffmpeg", &infos, &rates).unwrap();
+        let cmd_amf = &plan_amf.segment_commands[0];
+        assert_eq!(value_after(cmd_amf, "-c:v"), "h264_amf");
+        assert_eq!(value_after(cmd_amf, "-quality"), "quality");
+        assert_eq!(value_after(cmd_amf, "-rc"), "cqp");
+        assert_eq!(value_after(cmd_amf, "-qp_i"), "27");
+        assert_eq!(value_after(cmd_amf, "-qp_p"), "27");
+        assert!(plan_amf.warnings.iter().any(|w| w.contains("AMD AMF")));
+
+        // 3. Intel QSV (CRF mode)
+        let mut p_qsv = project();
+        p_qsv.output.profile_mode = "custom".into();
+        p_qsv.output.match_source_bitrate = false;
+        p_qsv.output.encode.rate_control = "crf".into();
+        p_qsv.output.encode.video_codec = "h264_qsv".into();
+        p_qsv.output.encode.crf = 28;
+        let plan_qsv = build_export_plan(&p_qsv, "out.mp4", "tmp", "ffmpeg", &infos, &rates).unwrap();
+        let cmd_qsv = &plan_qsv.segment_commands[0];
+        assert_eq!(value_after(cmd_qsv, "-c:v"), "h264_qsv");
+        assert_eq!(value_after(cmd_qsv, "-preset"), "medium");
+        assert_eq!(value_after(cmd_qsv, "-global_quality"), "28");
+        assert!(plan_qsv.warnings.iter().any(|w| w.contains("Intel QSV")));
     }
 }

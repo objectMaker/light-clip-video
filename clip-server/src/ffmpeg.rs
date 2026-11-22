@@ -19,6 +19,56 @@ pub type Progress = dyn Fn(i64, &str);
 
 static ACTIVE_EXPORT_CHILD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 static ACTIVE_WORKDIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static DETECTED_HW_ENCODER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn probe_single_encoder(ffmpeg: &Path, encoder: &str) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.04",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match cmd.status() {
+        Ok(s) => s.success(),
+        Err(_) => false,
+    }
+}
+
+pub fn detect_hardware_encoder(ffmpeg: &Path) -> Option<String> {
+    DETECTED_HW_ENCODER
+        .get_or_init(|| {
+            // 1. Try NVIDIA NVENC (GeForce / Quadro / RTX)
+            if probe_single_encoder(ffmpeg, "h264_nvenc") {
+                return Some("h264_nvenc".to_string());
+            }
+            // 2. Try AMD AMF (Radeon)
+            if probe_single_encoder(ffmpeg, "h264_amf") {
+                return Some("h264_amf".to_string());
+            }
+            // 3. Try Intel QSV (Intel UHD / Iris / Arc)
+            if probe_single_encoder(ffmpeg, "h264_qsv") {
+                return Some("h264_qsv".to_string());
+            }
+            None
+        })
+        .clone()
+}
 
 #[cfg(windows)]
 pub fn init_process_job_object() {
@@ -467,8 +517,19 @@ pub fn execute_export(
     let workdir_str = workdir.to_string_lossy().to_string();
     let ffmpeg_str = ffmpeg.to_string_lossy().to_string();
 
+    let mut project = project.clone();
+    let hw = detect_hardware_encoder(ffmpeg);
+    let cur_codec = project.output.encode.video_codec.as_str();
+    if cur_codec.is_empty() || cur_codec == "auto_gpu" || cur_codec == "auto" {
+        project.output.encode.video_codec = hw.clone().unwrap_or_else(|| "libx264".into());
+    } else if (cur_codec == "libx264" || cur_codec.is_empty()) && project.output.profile_mode.starts_with("builtin_720p") {
+        if let Some(hw_enc) = hw.clone() {
+            project.output.encode.video_codec = hw_enc;
+        }
+    }
+
     let plan: ExportPlan = clip_core::plan::build_export_plan(
-        project,
+        &project,
         output_path,
         &workdir_str,
         &ffmpeg_str,
@@ -476,7 +537,7 @@ pub fn execute_export(
         &bitrate_by_source,
     )?;
 
-    let segments = clip_core::remap::build_segments(project).map_err(|e| e.to_string())?;
+    let segments = clip_core::remap::build_segments(&project).map_err(|e| e.to_string())?;
     let n = plan.segment_commands.len().max(1) as f64;
 
     let mut warnings = plan.warnings.clone();
@@ -539,7 +600,7 @@ pub fn execute_export(
     );
     let mut final_video = plan.output_video.clone();
     if profile.embed_subtitles {
-        let st = preview_state(project).map_err(|e| e.to_string())?;
+        let st = preview_state(&project).map_err(|e| e.to_string())?;
         if !st.srt.is_empty() {
             let embed_src = workdir.join("embed.srt");
             let first_group = st.srt.keys().next().unwrap();
@@ -584,7 +645,7 @@ pub fn execute_export(
     }
 
     on_progress(100, "导出完成");
-    let st = preview_state(project).map_err(|e| e.to_string())?;
+    let st = preview_state(&project).map_err(|e| e.to_string())?;
     let segments_json = serde_json::to_value(&st.segments).unwrap_or(Value::Null);
     Ok(serde_json::json!({
         "video": final_video,
