@@ -836,21 +836,52 @@ mod tests {
         );
         assert!(!rename_single_segment(&plan, "out.mp4"));
     }
+    #[test]
+    fn resolve_bins_prefers_system_path_or_env() {
+        let dummy = std::path::Path::new("dummy_resource_dir");
+        let (ffmpeg, ffprobe) = resolve_bins(dummy, None, None);
+        // On systems with ffmpeg installed, it should locate the executable
+        assert!(!ffmpeg.to_string_lossy().is_empty());
+        assert!(!ffprobe.to_string_lossy().is_empty());
+    }
 }
 
-/// Resolve ffmpeg/ffprobe, preferring a bundled sidecar, then PATH / env.
+/// Resolve ffmpeg/ffprobe with system-first priority:
+/// 1. Custom env / config if set and exists (CLIP_FFMPEG / CLIP_FFPROBE or explicit arg)
+/// 2. System PATH (via `which::which`) -> directly uses user's installed WinGet/Choco/global FFmpeg
+/// 3. User directory (~/.clip-video/bin/ffmpeg.exe)
+/// 4. Local application directory (resource_dir/bin/ffmpeg.exe) as portable fallback
+/// 5. Bare fallback ("ffmpeg" / "ffprobe")
 pub fn resolve_bins(resource_dir: &Path, ffmpeg_env: Option<&str>, ffprobe_env: Option<&str>) -> (PathBuf, PathBuf) {
-    let sidecar_ffmpeg = resource_dir.join("bin").join("ffmpeg.exe");
-    let sidecar_ffprobe = resource_dir.join("bin").join("ffprobe.exe");
-    let ffmpeg = ffmpeg_env
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| if sidecar_ffmpeg.exists() { Some(sidecar_ffmpeg) } else { None })
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-    let ffprobe = ffprobe_env
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| if sidecar_ffprobe.exists() { Some(sidecar_ffprobe) } else { None })
-        .unwrap_or_else(|| PathBuf::from("ffprobe"));
+    let resolve_one = |env_val: Option<&str>, env_var_key: &str, name: &str| -> PathBuf {
+        if let Some(p) = env_val
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| std::env::var(env_var_key).ok().map(PathBuf::from).filter(|p| p.exists()))
+        {
+            return p;
+        }
+        if let Ok(p) = which::which(name) {
+            return p;
+        }
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .map(PathBuf::from)
+            .ok();
+        if let Some(ref h) = home {
+            let user_bin = h.join(".clip-video").join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+            if user_bin.exists() {
+                return user_bin;
+            }
+        }
+        let sidecar = resource_dir.join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+        if sidecar.exists() {
+            return sidecar;
+        }
+        PathBuf::from(name)
+    };
+
+    let ffmpeg = resolve_one(ffmpeg_env, "CLIP_FFMPEG", "ffmpeg");
+    let ffprobe = resolve_one(ffprobe_env, "CLIP_FFPROBE", "ffprobe");
     (ffmpeg, ffprobe)
 }

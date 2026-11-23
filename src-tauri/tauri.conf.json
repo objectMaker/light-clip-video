@@ -23,6 +23,6 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "resources": ["bin/ffmpeg.exe", "bin/ffprobe.exe"]
+    "resources": []
   }
 }
