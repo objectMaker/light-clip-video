@@ -69,7 +69,7 @@ export const apiClient = {
     post<{ clips: Project['clips']; project: Project; state: ProjectAndState['state'] }>('/api/clips/from-cues', body),
   shiftCues: (body: Record<string, unknown>) => post<CueShiftResult>('/api/cues/shift', body),
   exportSubtitles: (body: { format: string; output_dir: string; output_name: string; overwrite: boolean }) =>
-    post<{ subtitles: Record<string, string>; dir: string; format: string; renamed_from: string[] | null; count: number; remapped: boolean; default_path: string }>('/api/export-subtitles', body),
+    post<{ subtitles: Record<string, string>; dir: string; format: string; renamed_from: string[] | null; count: number; remapped: boolean; default_path: string; segments: Array<{ in_ms: number; out_ms: number; offset_ms: number; duration_ms: number }> }>('/api/export-subtitles', body),
   startExport: (body: { output_dir: string; output_name: string; overwrite: boolean }) =>
     post<{ task_id: string; output_path: string; renamed_from: string | null }>('/api/export', body),
   exportStatus: (id: string) => api<ExportStatus>(`/api/export/status?${q({ id })}`),
