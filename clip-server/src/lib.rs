@@ -701,21 +701,19 @@ fn export_subtitles(body: &Value, project: &Project) -> Result<Value, String> {
         "srt"
     };
 
-    let texts: HashMap<String, String> = if !project.clips.is_empty() {
-        let st = preview_state(project).map_err(|e| e.to_string())?;
-        if fmt == "vtt" {
-            st.vtt
+    let (texts, segments): (HashMap<String, String>, Vec<clip_core::remap::Segment>) =
+        if !project.clips.is_empty() {
+            let st = preview_state(project).map_err(|e| e.to_string())?;
+            let t = if fmt == "vtt" { st.vtt } else { st.srt };
+            (t, st.segments)
         } else {
-            st.srt
-        }
-    } else {
-        let w = cue_ops::whole_subtitle_text(project);
-        let mut m = HashMap::new();
-        for (g, ws) in w {
-            m.insert(g, if fmt == "vtt" { ws.vtt } else { ws.srt });
-        }
-        m
-    };
+            let w = cue_ops::whole_subtitle_text(project);
+            let mut m = HashMap::new();
+            for (g, ws) in w {
+                m.insert(g, if fmt == "vtt" { ws.vtt } else { ws.srt });
+            }
+            (m, Vec::new())
+        };
 
     let groups: Vec<String> = texts.keys().cloned().collect();
     if groups.is_empty() {
@@ -774,6 +772,7 @@ fn export_subtitles(body: &Value, project: &Project) -> Result<Value, String> {
         "count": final_paths.len(),
         "remapped": !project.clips.is_empty(),
         "default_path": target["default_path"],
+        "segments": segments,
     }))
 }
 
