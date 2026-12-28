@@ -484,10 +484,21 @@ pub fn build_export_plan(
                 vec![]
             };
 
-            cmd.push("-i".into());
-            cmd.push(source.path.clone());
-            cmd.push("-ss".into());
-            cmd.push(sec(seg.in_ms));
+            const HYBRID_PRE_SEEK_MS: i64 = 10_000;
+            if seg.in_ms > HYBRID_PRE_SEEK_MS {
+                let pre_ms = seg.in_ms - HYBRID_PRE_SEEK_MS;
+                cmd.push("-ss".into());
+                cmd.push(sec(pre_ms));
+                cmd.push("-i".into());
+                cmd.push(source.path.clone());
+                cmd.push("-ss".into());
+                cmd.push(sec(seg.in_ms - pre_ms));
+            } else {
+                cmd.push("-i".into());
+                cmd.push(source.path.clone());
+                cmd.push("-ss".into());
+                cmd.push(sec(seg.in_ms));
+            }
             cmd.push("-t".into());
             cmd.push(sec(duration));
             cmd.push("-map".into());
@@ -682,6 +693,76 @@ mod tests {
         assert!(cmd.contains(&"1.000".to_string()));
         assert!(cmd.contains(&"3.000".to_string())); // duration 4000-1000
         assert_eq!(plan.subtitle_format, "srt");
+    }
+
+    #[test]
+    fn precise_hybrid_seek_for_late_segment() {
+        let mut p = project();
+        p.sources[0].duration_ms = 2_000_000;
+        p.clips[0].start = crate::model::Boundary::at_time(1_759_559, 0);
+        p.clips[0].end = crate::model::Boundary::at_time(1_843_642, 0);
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let mut bitrates = HashMap::new();
+        bitrates.insert("s1".into(), (8_000_000i64, 192_000i64));
+        let plan = build_export_plan(&p, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &bitrates).unwrap();
+        let cmd = &plan.segment_commands[0];
+        let ii = cmd.iter().position(|c| c == "-i").unwrap();
+        let ss_positions: Vec<usize> = cmd
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| if tok == "-ss" { Some(idx) } else { None })
+            .collect();
+        assert_eq!(ss_positions.len(), 2, "expected pre-seek and post-seek -ss: {cmd:?}");
+        assert!(ss_positions[0] < ii && ss_positions[1] > ii);
+        assert_eq!(cmd[ss_positions[0] + 1], "1749.559");
+        assert_eq!(cmd[ss_positions[1] + 1], "10.000");
+        assert_eq!(value_after(cmd, "-t"), "84.083");
+    }
+
+    #[test]
+    fn precise_boundary_10s_keeps_output_seek() {
+        let mut p = project();
+        p.sources[0].duration_ms = 30_000;
+        p.clips[0].start = crate::model::Boundary::at_time(10_000, 0);
+        p.clips[0].end = crate::model::Boundary::at_time(15_000, 0);
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let mut bitrates = HashMap::new();
+        bitrates.insert("s1".into(), (8_000_000i64, 192_000i64));
+        let plan = build_export_plan(&p, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &bitrates).unwrap();
+        let cmd = &plan.segment_commands[0];
+        let ii = cmd.iter().position(|c| c == "-i").unwrap();
+        let ss_positions: Vec<usize> = cmd
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tok)| if tok == "-ss" { Some(idx) } else { None })
+            .collect();
+        assert_eq!(ss_positions.len(), 1);
+        assert!(ss_positions[0] > ii);
+        assert_eq!(cmd[ss_positions[0] + 1], "10.000");
+    }
+
+    #[test]
+    fn precise_mixed_multi_segment_hybrid_and_output_seek() {
+        let mut p = project();
+        p.sources[0].duration_ms = 120_000;
+        let mut late = p.clips[0].clone();
+        late.id = "c2".into();
+        late.start = crate::model::Boundary::at_time(60_000, 0);
+        late.end = crate::model::Boundary::at_time(75_000, 0);
+        p.clips.push(late);
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let mut bitrates = HashMap::new();
+        bitrates.insert("s1".into(), (8_000_000i64, 192_000i64));
+        let plan = build_export_plan(&p, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &bitrates).unwrap();
+        assert_eq!(plan.segment_commands.len(), 2);
+        let c0 = &plan.segment_commands[0];
+        let c1 = &plan.segment_commands[1];
+        assert_eq!(c0.iter().filter(|t| t.as_str() == "-ss").count(), 1);
+        assert_eq!(c1.iter().filter(|t| t.as_str() == "-ss").count(), 2);
+        assert_eq!(value_after(c1, "-ss"), "50.000");
     }
 
     #[test]

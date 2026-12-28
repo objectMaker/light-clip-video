@@ -437,13 +437,20 @@ fn open_media(body: &Value, state: &Arc<State>, cfg: &ServerConfig) -> Result<Va
         cue_edits: Vec::new(),
     };
 
+    let skip_keyframes = body
+        .get("skip_keyframes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     for (i, raw) in videos.iter().enumerate() {
         let path = clean_abs(raw);
         if !Path::new(&path).is_file() {
             return Err(format!("视频不存在: {path}"));
         }
         let mut source = ffmpeg::probe_source(&cfg.ffprobe_bin, &path, &format!("s{}", i + 1))?;
-        source.keyframes_ms = ffmpeg::list_keyframes(&cfg.ffprobe_bin, &path);
+        if !skip_keyframes {
+            source.keyframes_ms = ffmpeg::list_keyframes(&cfg.ffprobe_bin, &path);
+        }
         project.sources.push(source);
     }
 
