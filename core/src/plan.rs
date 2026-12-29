@@ -443,7 +443,22 @@ pub fn build_export_plan(
                     let ap = if !cfg.audio_profile.is_empty() {
                         Some(cfg.audio_profile.clone())
                     } else {
-                        a.and_then(|a| a.profile.clone())
+                        a.and_then(|a| {
+                            let is_aac = a
+                                .codec
+                                .as_deref()
+                                .map(|c| c.eq_ignore_ascii_case("aac"))
+                                .unwrap_or(false);
+                            if !is_aac {
+                                return None;
+                            }
+                            let p = a.profile.as_deref()?;
+                            let ok = matches!(
+                                p.to_ascii_lowercase().as_str(),
+                                "aac_low" | "aac_main"
+                            );
+                            if ok { Some(p.to_string()) } else { None }
+                        })
                     };
                     let ar = if cfg.sample_rate > 0 {
                         Some(cfg.sample_rate)
