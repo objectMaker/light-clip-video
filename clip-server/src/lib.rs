@@ -28,6 +28,10 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 const VIDEO_EXT: &[&str] = &[".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".flv", ".wmv"];
 const SUB_EXT: &[&str] = &[".srt", ".vtt", ".ass", ".ssa"];
+const MAX_COMPLETED_TASKS: usize = 20;
+const MAX_AUTOSAVE_FILES: usize = 30;
+
+static TASK_FINISH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct ServerConfig {
     pub host: String,
@@ -46,6 +50,71 @@ struct Task {
     message: String,
     result: Option<Value>,
     error: Option<String>,
+    finished_seq: Option<u64>,
+}
+
+fn prune_completed_tasks(tasks: &mut HashMap<String, Task>, keep: usize) {
+    let mut completed: Vec<(u64, String)> = tasks
+        .iter()
+        .filter(|(_, t)| t.status != "running")
+        .map(|(id, t)| (t.finished_seq.unwrap_or(0), id.clone()))
+        .collect();
+    if completed.len() <= keep {
+        return;
+    }
+    completed.sort_by_key(|(seq, _)| *seq);
+    let remove_count = completed.len() - keep;
+    for (_, id) in completed.into_iter().take(remove_count) {
+        tasks.remove(&id);
+    }
+}
+
+fn finish_task(
+    tasks: &mut HashMap<String, Task>,
+    tid: &str,
+    status: &str,
+    percent: Option<i64>,
+    message: &str,
+    result: Option<Value>,
+    error: Option<String>,
+) {
+    if let Some(t) = tasks.get_mut(tid) {
+        t.status = status.into();
+        if let Some(p) = percent {
+            t.percent = p;
+        }
+        t.message = message.into();
+        t.result = result;
+        t.error = error;
+        t.finished_seq = Some(TASK_FINISH_SEQ.fetch_add(1, Ordering::Relaxed));
+    }
+    prune_completed_tasks(tasks, MAX_COMPLETED_TASKS);
+}
+
+struct ExportTaskGuard {
+    state: Arc<State>,
+    tid: String,
+}
+
+impl Drop for ExportTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.state.tasks.lock() {
+            let still_running = tasks
+                .get(&self.tid)
+                .map_or(false, |t| t.status == "running");
+            if still_running {
+                finish_task(
+                    &mut tasks,
+                    &self.tid,
+                    "error",
+                    None,
+                    "导出线程异常终止",
+                    None,
+                    Some("导出线程意外中断或发生 panic".into()),
+                );
+            }
+        }
+    }
 }
 
 struct State {
@@ -115,11 +184,8 @@ fn respond_bytes(req: Request, data: Vec<u8>, ctype: &str) {
 /// Absolute path without the Windows `\\?\` verbatim prefix that
 /// `std::fs::canonicalize` adds (Python's `os.path.abspath` never does).
 fn custom_presets_path() -> PathBuf {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".clip-video")
+    ffmpeg::clip_home_dir()
+        .unwrap_or_else(|| PathBuf::from(".clip-video"))
         .join("custom_presets.json")
 }
 
@@ -136,7 +202,7 @@ fn load_custom_presets() -> Value {
 fn save_custom_presets(val: &Value) -> Result<(), String> {
     let p = custom_presets_path();
     if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建预设目录: {e}"))?;
     }
     let s = serde_json::to_string_pretty(val).map_err(|e| e.to_string())?;
     std::fs::write(&p, s).map_err(|e| e.to_string())
@@ -231,6 +297,30 @@ fn autosave_path(project: &Project, dir: &Path) -> PathBuf {
     dir.join(format!("{}.json", &key[..12]))
 }
 
+fn prune_autosave_dir(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().map(|x| x == "json").unwrap_or(false))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
 fn save_project_disk(project: &Project, dir: &Path) {
     if project.sources.is_empty() {
         return;
@@ -241,11 +331,16 @@ fn save_project_disk(project: &Project, dir: &Path) {
         "saved_at": iso_now(),
         "project": project,
     });
-    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("[clip-server] 无法创建自动保存目录 {}: {e}", dir.display());
+        return;
+    }
     let target = autosave_path(project, dir);
     let tmp = target.with_extension("tmp");
     if std::fs::write(&tmp, serde_json::to_string(&payload).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &target);
+        if std::fs::rename(&tmp, &target).is_ok() {
+            prune_autosave_dir(dir, MAX_AUTOSAVE_FILES);
+        }
     }
 }
 
@@ -296,9 +391,68 @@ fn recover_project(dir: &Path) -> Option<Value> {
 // Business handlers
 // ---------------------------------------------------------------------------
 
-fn allowed_media(project: &Project, path: &str) -> bool {
+fn is_media_allowed(state: &State, path: &str) -> bool {
     let p = clean_abs(path);
+    let project = state.project.lock().unwrap();
     project.sources.iter().any(|s| clean_abs(&s.path) == p)
+}
+
+fn update_project(
+    p: Project,
+    state: &State,
+    autosave_dir: &Path,
+) -> Result<clip_core::remap::PreviewState, String> {
+    // Validate BEFORE mutating in-memory state or persisting to disk.
+    let st = preview_state(&p).map_err(|e| e.to_string())?;
+    *state.project.lock().unwrap() = p.clone();
+    save_project_disk(&p, autosave_dir);
+    Ok(st)
+}
+
+fn handle_clips_from_cues(body: &Value, state: &State) -> Result<Value, (String, u16)> {
+    let source_id = body
+        .get("source_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if source_id.is_empty() {
+        return Err(("缺少有效的 source_id".to_string(), 400));
+    }
+    let mut project = state.project.lock().unwrap().clone();
+    let indices: Vec<i64> = body
+        .get("indices")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let track_id = body.get("track_id").and_then(|v| v.as_str());
+    let padding_start = body.get("padding_start_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+    let padding_end = body.get("padding_end_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+    let merge_gap = body.get("merge_gap_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+    let id_prefix = body
+        .get("id_prefix")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| uuid_like().chars().take(6).collect());
+    let clips = clip_core::remap::clips_from_cue_selection(
+        &project,
+        &source_id,
+        &indices,
+        track_id,
+        padding_start,
+        padding_end,
+        merge_gap,
+        &id_prefix,
+    )
+    .map_err(|e| (e.to_string(), 500))?;
+    if body.get("replace").and_then(|v| v.as_bool()).unwrap_or(true) {
+        project.clips = clips.clone();
+    } else {
+        project.clips.extend(clips.clone());
+    }
+    let st = preview_state(&project).map_err(|e| (e.to_string(), 500))?;
+    *state.project.lock().unwrap() = project.clone();
+    Ok(json!({ "clips": clips, "project": project, "state": st }))
 }
 
 fn export_batch_info(project: &Project) -> (Vec<String>, String, bool) {
@@ -760,7 +914,7 @@ fn export_subtitles(body: &Value, project: &Project) -> Result<Value, String> {
         999,
     )?;
     if let Some(parent) = Path::new(&final_paths[0]).parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建字幕输出目录: {e}"))?;
     }
     for (g, p) in groups.iter().zip(final_paths.iter()) {
         std::fs::write(p, &texts[g]).map_err(|e| e.to_string())?;
@@ -1140,7 +1294,7 @@ fn start_export(body: &Value, state: &Arc<State>, cfg: &Arc<ServerConfig>) -> Re
     let output_path = target.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let dir = target.get("dir").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if !dir.is_empty() {
-        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
     }
 
     let task_id = uuid_like();
@@ -1150,6 +1304,7 @@ fn start_export(body: &Value, state: &Arc<State>, cfg: &Arc<ServerConfig>) -> Re
         message: "准备中".into(),
         result: None,
         error: None,
+        finished_seq: None,
     };
     state.tasks.lock().unwrap().insert(task_id.clone(), task);
 
@@ -1160,16 +1315,24 @@ fn start_export(body: &Value, state: &Arc<State>, cfg: &Arc<ServerConfig>) -> Re
     let tid = task_id.clone();
     let target_for_thread = target.clone();
     thread::spawn(move || {
-        let st_prog = Arc::clone(&state2);
-        let tid_prog = tid.clone();
-        let on_progress = move |pct: i64, msg: &str| {
-            if let Some(t) = st_prog.tasks.lock().unwrap().get_mut(&tid_prog) {
-                t.percent = t.percent.max(pct.min(99));
-                t.message = msg.to_string();
-            }
+        let _guard = ExportTaskGuard {
+            state: Arc::clone(&state2),
+            tid: tid.clone(),
         };
-        match ffmpeg::execute_export(&project, &out, &ffmpeg, &ffprobe, &on_progress) {
-            Ok(mut result) => {
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let st_prog = Arc::clone(&state2);
+            let tid_prog = tid.clone();
+            let on_progress = move |pct: i64, msg: &str| {
+                if let Some(t) = st_prog.tasks.lock().unwrap().get_mut(&tid_prog) {
+                    t.percent = t.percent.max(pct.min(99));
+                    t.message = msg.to_string();
+                }
+            };
+            ffmpeg::execute_export(&project, &out, &ffmpeg, &ffprobe, &on_progress)
+        }));
+        let mut tasks = state2.tasks.lock().unwrap();
+        match panic_res {
+            Ok(Ok(mut result)) => {
                 if let Value::Object(map) = &mut result {
                     map.insert(
                         "renamed_from".into(),
@@ -1180,19 +1343,56 @@ fn start_export(body: &Value, state: &Arc<State>, cfg: &Arc<ServerConfig>) -> Re
                         target_for_thread.get("default_path").cloned().unwrap_or(Value::Null),
                     );
                 }
-                if let Some(t) = state2.tasks.lock().unwrap().get_mut(&tid) {
-                    t.status = "done".into();
-                    t.percent = 100;
-                    t.message = "导出完成".into();
-                    t.result = Some(result);
+                finish_task(
+                    &mut tasks,
+                    &tid,
+                    "done",
+                    Some(100),
+                    "导出完成",
+                    Some(result),
+                    None,
+                );
+            }
+            Ok(Err(e)) => {
+                if ffmpeg::is_cancelled_error(&e) || ffmpeg::is_abort_requested() {
+                    finish_task(
+                        &mut tasks,
+                        &tid,
+                        "cancelled",
+                        None,
+                        "已取消",
+                        None,
+                        Some("导出已取消".into()),
+                    );
+                } else {
+                    finish_task(
+                        &mut tasks,
+                        &tid,
+                        "error",
+                        None,
+                        "导出失败",
+                        None,
+                        Some(e),
+                    );
                 }
             }
-            Err(e) => {
-                if let Some(t) = state2.tasks.lock().unwrap().get_mut(&tid) {
-                    t.status = "error".into();
-                    t.message = "导出失败".into();
-                    t.error = Some(e);
-                }
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "未知 panic".to_string()
+                };
+                finish_task(
+                    &mut tasks,
+                    &tid,
+                    "error",
+                    None,
+                    "导出线程异常终止",
+                    None,
+                    Some(format!("导出线程 panic: {msg}")),
+                );
             }
         }
     });
@@ -1393,8 +1593,7 @@ fn route_get(req: Request, route: &str, q: &HashMap<String, String>, state: &Arc
         }
         "/api/encode-params" => {
             let path = get("path");
-            let project = state.project.lock().unwrap().clone();
-            if path.is_empty() || !allowed_media(&project, path) || !Path::new(path).is_file() {
+            if path.is_empty() || !is_media_allowed(state, path) || !Path::new(path).is_file() {
                 respond_err(req, "未登记的媒体文件", 403);
                 return;
             }
@@ -1405,8 +1604,7 @@ fn route_get(req: Request, route: &str, q: &HashMap<String, String>, state: &Arc
         }
         "/api/subtitles/embedded" => {
             let path = get("path");
-            let project = state.project.lock().unwrap().clone();
-            if path.is_empty() || !allowed_media(&project, path) || !Path::new(path).is_file() {
+            if path.is_empty() || !is_media_allowed(state, path) || !Path::new(path).is_file() {
                 respond_err(req, "未登记的媒体文件", 403);
                 return;
             }
@@ -1447,8 +1645,7 @@ fn route_get(req: Request, route: &str, q: &HashMap<String, String>, state: &Arc
         }
         "/api/media" => {
             let path = get("path").to_string();
-            let project = state.project.lock().unwrap().clone();
-            if path.is_empty() || !allowed_media(&project, &path) || !Path::new(&path).is_file() {
+            if path.is_empty() || !is_media_allowed(state, &path) || !Path::new(&path).is_file() {
                 respond_err(req, "未登记的媒体文件", 403);
                 return;
             }
@@ -1458,8 +1655,7 @@ fn route_get(req: Request, route: &str, q: &HashMap<String, String>, state: &Arc
         "/api/thumb" => {
             let path = get("path").to_string();
             let t: f64 = get("t").parse().unwrap_or(0.0);
-            let project = state.project.lock().unwrap().clone();
-            if !allowed_media(&project, &path) {
+            if !is_media_allowed(state, &path) {
                 respond_err(req, "未登记的媒体文件", 403);
                 return;
             }
@@ -1470,8 +1666,7 @@ fn route_get(req: Request, route: &str, q: &HashMap<String, String>, state: &Arc
         }
         "/api/waveform" => {
             let path = get("path").to_string();
-            let project = state.project.lock().unwrap().clone();
-            if !allowed_media(&project, &path) {
+            if !is_media_allowed(state, &path) {
                 respond_err(req, "未登记的媒体文件", 403);
                 return;
             }
@@ -1500,14 +1695,10 @@ fn route_post(mut req: Request, route: &str, state: &Arc<State>, cfg: &Arc<Serve
                 .get("project")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             match project {
-                Some(p) => {
-                    *state.project.lock().unwrap() = p.clone();
-                    save_project_disk(&p, &cfg.autosave_dir);
-                    match preview_state(&p) {
-                        Ok(st) => respond_json(req, &json!({ "state": st }), 200),
-                        Err(e) => respond_err(req, &e.to_string(), 500),
-                    }
-                }
+                Some(p) => match update_project(p, state, &cfg.autosave_dir) {
+                    Ok(st) => respond_json(req, &json!({ "state": st }), 200),
+                    Err(e) => respond_err(req, &e, 500),
+                },
                 None => respond_err(req, "无效的工程数据", 500),
             }
         }
@@ -1607,52 +1798,10 @@ fn route_post(mut req: Request, route: &str, state: &Arc<State>, cfg: &Arc<Serve
             let b = clip_core::remap::snap_to_cue(&project, source_id, ms, tol);
             respond_json(req, &json!({ "boundary": b }), 200);
         }
-        "/api/clips/from-cues" => {
-            let mut project = state.project.lock().unwrap().clone();
-            let source_id = body.get("source_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let indices: Vec<i64> = body
-                .get("indices")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                .unwrap_or_default();
-            let track_id = body.get("track_id").and_then(|v| v.as_str());
-            let padding_start = body.get("padding_start_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            let padding_end = body.get("padding_end_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            let merge_gap = body.get("merge_gap_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            let id_prefix = body
-                .get("id_prefix")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| uuid_like().chars().take(6).collect());
-            match clip_core::remap::clips_from_cue_selection(
-                &project,
-                &source_id,
-                &indices,
-                track_id,
-                padding_start,
-                padding_end,
-                merge_gap,
-                &id_prefix,
-            ) {
-                Ok(clips) => {
-                    if body.get("replace").and_then(|v| v.as_bool()).unwrap_or(true) {
-                        project.clips = clips.clone();
-                    } else {
-                        project.clips.extend(clips.clone());
-                    }
-                    *state.project.lock().unwrap() = project.clone();
-                    match preview_state(&project) {
-                        Ok(st) => respond_json(
-                            req,
-                            &json!({ "clips": clips, "project": project, "state": st }),
-                            200,
-                        ),
-                        Err(e) => respond_err(req, &e.to_string(), 500),
-                    }
-                }
-                Err(e) => respond_err(req, &e.to_string(), 500),
-            }
-        }
+        "/api/clips/from-cues" => match handle_clips_from_cues(&body, state) {
+            Ok(v) => respond_json(req, &v, 200),
+            Err((e, status)) => respond_err(req, &e, status),
+        },
         "/api/export" => match start_export(&body, state, cfg) {
             Ok(v) => respond_json(req, &v, 200),
             Err(e) => respond_err(req, &e, 500),
@@ -1812,5 +1961,132 @@ mod tests {
     fn mkdir_without_parent_has_a_helpful_error() {
         let err = mkdir(&json!({ "parent": "", "name": "剪辑" })).unwrap_err();
         assert!(err.contains("请先进入"));
+    }
+
+    #[test]
+    fn clips_from_cues_rejects_empty_source_id_with_400() {
+        let state = State {
+            project: Mutex::new(Project::default()),
+            tasks: Mutex::new(HashMap::new()),
+        };
+        let (msg, code) = handle_clips_from_cues(&json!({ "indices": [0] }), &state).unwrap_err();
+        assert_eq!(code, 400);
+        assert!(msg.contains("source_id"));
+
+        let (_, code2) =
+            handle_clips_from_cues(&json!({ "source_id": "   ", "indices": [0] }), &state)
+                .unwrap_err();
+        assert_eq!(code2, 400);
+    }
+
+    #[test]
+    fn update_project_rejects_invalid_clip_without_mutating_state() {
+        let mut initial = Project::default();
+        initial.name = "original".into();
+        let state = State {
+            project: Mutex::new(initial.clone()),
+            tasks: Mutex::new(HashMap::new()),
+        };
+        let dir = std::env::temp_dir().join(format!("clipvideo_updproj_{}", std::process::id()));
+        let mut invalid = Project::default();
+        invalid.name = "bad".into();
+        invalid.clips.push(clip_core::model::Clip {
+            id: "bad_clip".into(),
+            source_id: "nonexistent".into(),
+            start: clip_core::model::Boundary::at_time(0, 0),
+            end: clip_core::model::Boundary::at_time(1000, 0),
+            track_ids: vec![],
+            label: "bad".into(),
+        });
+        assert!(update_project(invalid, &state, &dir).is_err());
+        assert_eq!(state.project.lock().unwrap().name, "original");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn prune_completed_tasks_caps_at_20_and_keeps_running() {
+        let mut tasks = HashMap::new();
+        tasks.insert(
+            "active".into(),
+            Task {
+                status: "running".into(),
+                percent: 10,
+                message: "run".into(),
+                result: None,
+                error: None,
+                finished_seq: None,
+            },
+        );
+        for i in 0..25 {
+            let id = format!("t{i}");
+            tasks.insert(
+                id.clone(),
+                Task {
+                    status: "running".into(),
+                    percent: 0,
+                    message: "".into(),
+                    result: None,
+                    error: None,
+                    finished_seq: None,
+                },
+            );
+            finish_task(&mut tasks, &id, "done", Some(100), "done", None, None);
+        }
+        assert!(tasks.contains_key("active"));
+        assert!(!tasks.contains_key("t0"));
+        assert!(!tasks.contains_key("t4"));
+        assert!(tasks.contains_key("t5"));
+        assert!(tasks.contains_key("t24"));
+        assert_eq!(tasks.len(), 21);
+    }
+
+    #[test]
+    fn export_task_guard_marks_running_task_error_on_drop() {
+        let state = Arc::new(State {
+            project: Mutex::new(Project::default()),
+            tasks: Mutex::new(HashMap::new()),
+        });
+        state.tasks.lock().unwrap().insert(
+            "panic_job".into(),
+            Task {
+                status: "running".into(),
+                percent: 50,
+                message: "running".into(),
+                result: None,
+                error: None,
+                finished_seq: None,
+            },
+        );
+        {
+            let _guard = ExportTaskGuard {
+                state: Arc::clone(&state),
+                tid: "panic_job".into(),
+            };
+        }
+        let tasks = state.tasks.lock().unwrap();
+        let t = tasks.get("panic_job").unwrap();
+        assert_eq!(t.status, "error");
+        assert!(t.error.as_deref().unwrap_or("").contains("panic"));
+    }
+
+    #[test]
+    fn prune_autosave_dir_keeps_newest_files() {
+        let dir = std::env::temp_dir().join(format!("clipvideo_prune_as_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("p_{i}.json")), b"{}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        prune_autosave_dir(&dir, 3);
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.contains(&"p_4.json".to_string()));
+        assert!(!remaining.contains(&"p_0.json".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

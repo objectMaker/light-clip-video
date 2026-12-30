@@ -7,19 +7,228 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use clip_core::model::Project;
-use clip_core::plan::ExportPlan;
+use clip_core::paths::safe_group;
+use clip_core::plan::{is_hw_compatible_pix_fmt, is_hw_encoder, ExportPlan};
 use clip_core::presets::resolve_profile;
 use clip_core::remap::preview_state;
 use serde_json::Value;
 
 pub type Progress = dyn Fn(i64, &str);
 
-static ACTIVE_EXPORT_CHILD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-static ACTIVE_WORKDIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-static DETECTED_HW_ENCODER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+pub const EXPORT_CANCELLED_ERR: &str = "EXPORT_CANCELLED: 导出已取消";
+const STALE_WORKDIR_AGE: Duration = Duration::from_secs(6 * 3600);
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const FFPROBE_CACHE_CAP: usize = 16;
+const THUMB_CACHE_CAP: usize = 64;
+const WAVEFORM_CACHE_CAP: usize = 16;
+const MEDIA_WORKER_LIMIT: usize = 3;
+
+static ACTIVE_EXPORT_CHILD: Mutex<Option<u32>> = Mutex::new(None);
+static ACTIVE_WORKDIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
+static DETECTED_HW_ENCODER: OnceLock<Option<String>> = OnceLock::new();
+static DETECTED_NVENC_AQ: OnceLock<bool> = OnceLock::new();
+
+pub fn is_abort_requested() -> bool {
+    ABORT_REQUESTED.load(Ordering::SeqCst)
+}
+
+pub fn is_cancelled_error(err: &str) -> bool {
+    err.starts_with("EXPORT_CANCELLED:")
+}
+
+/// Resolve the clip-video home directory, honoring `CLIP_HOME_DIR` first.
+pub fn clip_home_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("CLIP_HOME_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| PathBuf::from(h).join(".clip-video"))
+}
+
+/// Return a UTF-8 char-boundary-safe tail slice of at most `max_bytes` bytes.
+pub fn stderr_tail(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Parse an ffmpeg `-progress pipe:1` line into a `[0.0, 1.0]` completion fraction.
+/// Both `out_time_us=` and `out_time_ms=` are reported in microseconds by ffmpeg.
+pub fn parse_progress_frac(line: &str, total_ms: i64) -> Option<f64> {
+    let us_str = line
+        .strip_prefix("out_time_us=")
+        .or_else(|| line.strip_prefix("out_time_ms="))?;
+    let us = us_str.trim().parse::<i64>().ok()?;
+    if us < 0 {
+        return None;
+    }
+    let ms = us as f64 / 1000.0;
+    Some((ms / total_ms.max(1) as f64).clamp(0.0, 1.0))
+}
+
+/// Format a single ffmpeg concat demuxer list entry with forward slashes and escaped single quotes.
+pub fn format_concat_list_entry(dest: &str) -> String {
+    let escaped = dest.replace('\\', "/").replace('\'', "'\\''");
+    format!("file '{escaped}'\n")
+}
+
+struct LruCache<K, V> {
+    cap: usize,
+    entries: Vec<(K, V)>,
+}
+
+impl<K: Eq, V: Clone> LruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        let item = self.entries.remove(idx);
+        let val = item.1.clone();
+        self.entries.push(item);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(idx);
+        }
+        self.entries.push((key, val));
+        while self.entries.len() > self.cap {
+            self.entries.remove(0);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaCacheKey {
+    path: PathBuf,
+    size_bytes: u64,
+    mtime_ns: u128,
+}
+
+fn media_cache_key(path: &str) -> Option<MediaCacheKey> {
+    let p = Path::new(path);
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let meta = std::fs::metadata(p).ok()?;
+    let size_bytes = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(MediaCacheKey {
+        path: canon,
+        size_bytes,
+        mtime_ns,
+    })
+}
+
+fn ffprobe_cache() -> &'static Mutex<LruCache<MediaCacheKey, Value>> {
+    static CACHE: OnceLock<Mutex<LruCache<MediaCacheKey, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(FFPROBE_CACHE_CAP)))
+}
+
+fn thumb_cache() -> &'static Mutex<LruCache<(MediaCacheKey, u64), Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<LruCache<(MediaCacheKey, u64), Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(THUMB_CACHE_CAP)))
+}
+
+fn waveform_cache() -> &'static Mutex<LruCache<MediaCacheKey, Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<LruCache<MediaCacheKey, Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LruCache::new(WAVEFORM_CACHE_CAP)))
+}
+
+struct Semaphore {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct SemaphoreGuard<'a>(&'a Semaphore);
+
+impl Drop for SemaphoreGuard<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.lock().unwrap();
+        *avail += 1;
+        self.0.cvar.notify_one();
+    }
+}
+
+impl Semaphore {
+    fn acquire(&self) -> SemaphoreGuard<'_> {
+        let mut avail = self.state.lock().unwrap();
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap();
+        }
+        *avail -= 1;
+        SemaphoreGuard(self)
+    }
+}
+
+fn media_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore {
+        state: Mutex::new(MEDIA_WORKER_LIMIT),
+        cvar: Condvar::new(),
+    })
+}
+
+fn run_probe_cmd(mut cmd: Command, timeout: Duration) -> bool {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
 
 fn probe_single_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     let mut cmd = Command::new(ffmpeg);
@@ -33,21 +242,34 @@ fn probe_single_encoder(ffmpeg: &Path, encoder: &str) -> bool {
         "-f",
         "null",
         "-",
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    ]);
+    run_probe_cmd(cmd, ENCODER_PROBE_TIMEOUT)
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+fn probe_nvenc_aq(ffmpeg: &Path) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.04",
+        "-c:v",
+        "h264_nvenc",
+        "-spatial-aq",
+        "1",
+        "-temporal-aq",
+        "1",
+        "-rc-lookahead",
+        "20",
+        "-f",
+        "null",
+        "-",
+    ]);
+    run_probe_cmd(cmd, ENCODER_PROBE_TIMEOUT)
+}
 
-    match cmd.status() {
-        Ok(s) => s.success(),
-        Err(_) => false,
-    }
+pub fn detect_nvenc_aq(ffmpeg: &Path) -> bool {
+    *DETECTED_NVENC_AQ.get_or_init(|| probe_nvenc_aq(ffmpeg))
 }
 
 pub fn detect_hardware_encoder(ffmpeg: &Path) -> Option<String> {
@@ -141,6 +363,7 @@ pub fn init_process_job_object() {
 pub fn init_process_job_object() {}
 
 pub fn abort_active_export() {
+    ABORT_REQUESTED.store(true, Ordering::SeqCst);
     if let Ok(mut lock) = ACTIVE_EXPORT_CHILD.lock() {
         if let Some(pid) = lock.take() {
             #[cfg(windows)]
@@ -159,16 +382,8 @@ pub fn abort_active_export() {
             }
         }
     }
-    if let Ok(mut lock) = ACTIVE_WORKDIR.lock() {
-        if let Some(dir) = lock.take() {
-            for _ in 0..10 {
-                if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
+    // Do NOT race-delete ACTIVE_WORKDIR here; WorkdirGuard::drop removes it
+    // cleanly after the ffmpeg child has exited.
 }
 
 pub fn cleanup_stale_workdirs(parent: &Path) {
@@ -178,7 +393,15 @@ pub fn cleanup_stale_workdirs(parent: &Path) {
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with(".clipvideo-tmp-") || name.starts_with("clipvideo_") {
-                        let _ = std::fs::remove_dir_all(&path);
+                        let is_stale = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .map_or(false, |age| age >= STALE_WORKDIR_AGE);
+                        if is_stale {
+                            let _ = std::fs::remove_dir_all(&path);
+                        }
                     }
                 }
             }
@@ -278,11 +501,31 @@ fn probe_json(ffprobe: &Path, args: &[&str]) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe 输出解析失败: {e}"))
 }
 
-pub fn probe_source(ffprobe: &Path, path: &str, source_id: &str) -> Result<clip_core::model::Source, String> {
+/// Run ffprobe once for format + streams JSON, reusing a bounded LRU cache
+/// keyed by `(canonical_path, size_bytes, mtime_ns)`.
+fn probe_media_json(ffprobe: &Path, path: &str) -> Result<Value, String> {
+    let key = media_cache_key(path);
+    if let Some(ref k) = key {
+        if let Ok(mut cache) = ffprobe_cache().lock() {
+            if let Some(hit) = cache.get(k) {
+                return Ok(hit);
+            }
+        }
+    }
     let json = probe_json(
         ffprobe,
         &["-v", "error", "-show_format", "-show_streams", "-of", "json", path],
     )?;
+    if let Some(k) = key {
+        if let Ok(mut cache) = ffprobe_cache().lock() {
+            cache.insert(k, json.clone());
+        }
+    }
+    Ok(json)
+}
+
+pub fn probe_source(ffprobe: &Path, path: &str, source_id: &str) -> Result<clip_core::model::Source, String> {
+    let json = probe_media_json(ffprobe, path)?;
     Ok(clip_core::probe::parse_source(&json, Some(source_id), path))
 }
 
@@ -290,10 +533,7 @@ pub fn probe_encode_params(
     ffprobe: &Path,
     path: &str,
 ) -> Result<clip_core::probe::EncodeParams, String> {
-    let json = probe_json(
-        ffprobe,
-        &["-v", "error", "-show_streams", "-show_format", "-of", "json", path],
-    )?;
+    let json = probe_media_json(ffprobe, path)?;
     Ok(clip_core::probe::parse_encode_params(&json))
 }
 
@@ -302,10 +542,7 @@ pub fn probe_subtitle_streams(
     ffprobe: &Path,
     path: &str,
 ) -> Result<Vec<clip_core::probe::SubtitleStreamInfo>, String> {
-    let json = probe_json(
-        ffprobe,
-        &["-v", "error", "-show_streams", "-of", "json", path],
-    )?;
+    let json = probe_media_json(ffprobe, path)?;
     Ok(clip_core::probe::parse_subtitle_streams(&json))
 }
 
@@ -418,12 +655,9 @@ fn run_ffmpeg_progress(
             Ok(l) => l,
             Err(_) => break,
         };
-        if let Some(rest) = line.strip_prefix("out_time_ms=") {
-            if let Ok(ms) = rest.trim().parse::<i64>() {
-                let frac = (ms as f64 / total_ms.max(1) as f64).clamp(0.0, 1.0);
-                let pct = (seg_start + seg_span * frac).round() as i64;
-                on_progress(pct, "正在导出视频片段");
-            }
+        if let Some(frac) = parse_progress_frac(&line, total_ms) {
+            let pct = (seg_start + seg_span * frac).round() as i64;
+            on_progress(pct, "正在导出视频片段");
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -434,8 +668,11 @@ fn run_ffmpeg_progress(
     }
     let stderr_out = rx.recv().unwrap_or_default();
     let _ = stderr_thread.join();
+    if is_abort_requested() {
+        return Err(EXPORT_CANCELLED_ERR.to_string());
+    }
     if !status.success() {
-        let tail = &stderr_out[stderr_out.len().saturating_sub(1500)..];
+        let tail = stderr_tail(&stderr_out, 1500);
         return Err(format!(
             "ffmpeg 失败（退出码 {}）:\n{}",
             status.code().unwrap_or(-1),
@@ -445,104 +682,30 @@ fn run_ffmpeg_progress(
     Ok(())
 }
 
-fn safe_group(group: &str) -> String {
-    let cleaned: String = group
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
+fn plan_uses_hw_encoder(plan: &ExportPlan) -> Option<String> {
+    for cmd in &plan.segment_commands {
+        if let Some(pos) = cmd.iter().position(|t| t == "-c:v") {
+            if let Some(codec) = cmd.get(pos + 1) {
+                if is_hw_encoder(codec) {
+                    return Some(codec.clone());
+                }
             }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "sub".to_string()
-    } else {
-        cleaned
+        }
     }
+    None
 }
 
-/// Run `plan.build_export_plan` then execute every ffmpeg step. Assembles the
-/// same result dict the Python `export_project` returns.
-pub fn execute_export(
-    project: &Project,
-    output_path: &str,
+fn run_segments_pass(
     ffmpeg: &Path,
-    ffprobe: &Path,
+    plan: &ExportPlan,
+    segments: &[clip_core::remap::Segment],
     on_progress: &Progress,
-) -> Result<Value, String> {
-    if project.clips.is_empty() {
-        return Err("没有可导出的片段".to_string());
-    }
-    for s in &project.sources {
-        if !Path::new(&s.path).is_file() {
-            return Err(format!("源视频不存在: {}", s.path));
-        }
-    }
-
-    let mut info_by_source: HashMap<String, clip_core::probe::EncodeParams> = HashMap::new();
-    let mut bitrate_by_source: HashMap<String, (i64, i64)> = HashMap::new();
-    for s in &project.sources {
-        // ONE ffprobe per source. `source_bitrates()` understands ffprobe's
-        // STRING `bit_rate` values; the removed `probe_bitrates()` used
-        // `Value::as_i64()` and therefore always returned (0, 0), which made
-        // the exporter silently fall back to CRF 18 and inflate low-bitrate
-        // files by ~4x.
-        let info = probe_encode_params(ffprobe, &s.path)?;
-        let rates = clip_core::probe::source_bitrates(&info);
-        bitrate_by_source.insert(s.id.clone(), rates);
-        info_by_source.insert(s.id.clone(), info);
-    }
-
-    // Temp files live inside the output folder (same drive as the final
-    // video), not in the system temp dir: no cross-drive copy, and every
-    // step of the export happens where the result ends up. The guard below
-    // deletes the temp dir when the export returns, success or failure.
-    let out_parent = Path::new(output_path).parent();
-    if let Some(dir) = out_parent {
-        cleanup_stale_workdirs(dir);
-    }
-    let workdir = match out_parent {
-        Some(dir) if !dir.as_os_str().is_empty() => {
-            dir.join(format!(".clipvideo-tmp-{}", std::process::id()))
-        }
-        _ => std::env::temp_dir().join(format!("clipvideo_{}", std::process::id())),
-    };
-    std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
-    if let Ok(mut lock) = ACTIVE_WORKDIR.lock() {
-        *lock = Some(workdir.clone());
-    }
-    let _workdir_guard = WorkdirGuard(workdir.clone());
-    let workdir_str = workdir.to_string_lossy().to_string();
-    let ffmpeg_str = ffmpeg.to_string_lossy().to_string();
-
-    let mut project = project.clone();
-    let hw = detect_hardware_encoder(ffmpeg);
-    let cur_codec = project.output.encode.video_codec.as_str();
-    if cur_codec.is_empty() || cur_codec == "auto_gpu" || cur_codec == "auto" {
-        project.output.encode.video_codec = hw.clone().unwrap_or_else(|| "libx264".into());
-    } else if (cur_codec == "libx264" || cur_codec.is_empty()) && project.output.profile_mode.starts_with("builtin_720p") {
-        if let Some(hw_enc) = hw.clone() {
-            project.output.encode.video_codec = hw_enc;
-        }
-    }
-
-    let plan: ExportPlan = clip_core::plan::build_export_plan(
-        &project,
-        output_path,
-        &workdir_str,
-        &ffmpeg_str,
-        &info_by_source,
-        &bitrate_by_source,
-    )?;
-
-    let segments = clip_core::remap::build_segments(&project).map_err(|e| e.to_string())?;
+) -> Result<(), String> {
     let n = plan.segment_commands.len().max(1) as f64;
-
-    let mut warnings = plan.warnings.clone();
-
     for (i, cmd) in plan.segment_commands.iter().enumerate() {
+        if is_abort_requested() {
+            return Err(EXPORT_CANCELLED_ERR.to_string());
+        }
         let dur = if i < segments.len() {
             segments[i].duration_ms
         } else {
@@ -556,6 +719,163 @@ pub fn execute_export(
         );
         run_ffmpeg_progress(ffmpeg, cmd, dur, start as f64, span as f64, on_progress)?;
     }
+    Ok(())
+}
+
+fn cleanup_segment_files(plan: &ExportPlan) {
+    for cmd in &plan.segment_commands {
+        if let Some(dest) = cmd.last() {
+            let _ = std::fs::remove_file(dest);
+        }
+    }
+}
+
+/// Run `plan.build_export_plan` then execute every ffmpeg step. Assembles the
+/// same result dict the Python `export_project` returns.
+pub fn execute_export(
+    project: &Project,
+    output_path: &str,
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    on_progress: &Progress,
+) -> Result<Value, String> {
+    ABORT_REQUESTED.store(false, Ordering::SeqCst);
+
+    if project.clips.is_empty() {
+        return Err("没有可导出的片段".to_string());
+    }
+    for s in &project.sources {
+        if !Path::new(&s.path).is_file() {
+            return Err(format!("源视频不存在: {}", s.path));
+        }
+    }
+
+    // Temp files live inside the output folder (same drive as the final
+    // video), never in the system temp dir (protects C: SSD and avoids
+    // cross-drive copies). Validate the output parent directory before
+    // running ffprobe so we fail fast on invalid paths.
+    let out_parent = Path::new(output_path).parent();
+    let workdir = match out_parent {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            cleanup_stale_workdirs(dir);
+            let seq = WORKDIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            dir.join(format!(".clipvideo-tmp-{}-{}", std::process::id(), seq))
+        }
+        _ => {
+            return Err(
+                "输出路径缺少有效的父目录，请指定明确的输出目录（拒绝回退到系统临时目录）"
+                    .to_string(),
+            );
+        }
+    };
+
+    let mut info_by_source: HashMap<String, clip_core::probe::EncodeParams> = HashMap::new();
+    let mut bitrate_by_source: HashMap<String, (i64, i64)> = HashMap::new();
+    for s in &project.sources {
+        // ONE ffprobe per source (cached across API/export calls).
+        let info = probe_encode_params(ffprobe, &s.path)?;
+        let rates = clip_core::probe::source_bitrates(&info);
+        bitrate_by_source.insert(s.id.clone(), rates);
+        info_by_source.insert(s.id.clone(), info);
+    }
+
+    std::fs::create_dir_all(&workdir).map_err(|e| format!("无法创建导出临时目录: {e}"))?;
+    if let Ok(mut lock) = ACTIVE_WORKDIR.lock() {
+        *lock = Some(workdir.clone());
+    }
+    let _workdir_guard = WorkdirGuard(workdir.clone());
+    let workdir_str = workdir.to_string_lossy().to_string();
+    let ffmpeg_str = ffmpeg.to_string_lossy().to_string();
+
+    if is_abort_requested() {
+        return Err(EXPORT_CANCELLED_ERR.to_string());
+    }
+
+    let mut project = project.clone();
+    let resolved_pix_fmt = if !project.output.encode.pix_fmt.is_empty() {
+        project.output.encode.pix_fmt.clone()
+    } else {
+        let prof = resolve_profile(
+            &project.output.profile_mode,
+            &project.output.encode,
+            &project.output.preset,
+            project.output.embed_subtitles,
+        );
+        if !prof.encode.pix_fmt.is_empty() {
+            prof.encode.pix_fmt
+        } else {
+            project
+                .sources
+                .first()
+                .and_then(|s| info_by_source.get(&s.id))
+                .and_then(|i| i.video.pix_fmt.clone())
+                .unwrap_or_default()
+        }
+    };
+    let cur_codec = project.output.encode.video_codec.clone();
+    if cur_codec.is_empty() || cur_codec == "auto_gpu" || cur_codec == "auto" {
+        if is_hw_compatible_pix_fmt(&resolved_pix_fmt) {
+            let hw = detect_hardware_encoder(ffmpeg);
+            project.output.encode.video_codec = hw.unwrap_or_else(|| "libx264".into());
+        } else {
+            project.output.encode.video_codec = "libx264".into();
+        }
+    }
+
+    let nvenc_aq = if project.output.encode.video_codec == "h264_nvenc" {
+        is_hw_compatible_pix_fmt(&resolved_pix_fmt) && detect_nvenc_aq(ffmpeg)
+    } else {
+        false
+    };
+
+    let mut plan: ExportPlan = clip_core::plan::build_export_plan_with_opts(
+        &project,
+        output_path,
+        &workdir_str,
+        &ffmpeg_str,
+        &info_by_source,
+        &bitrate_by_source,
+        nvenc_aq,
+    )?;
+
+    let segments = clip_core::remap::build_segments(&project).map_err(|e| e.to_string())?;
+    let total_duration_ms: i64 = segments.iter().map(|s| s.duration_ms).sum::<i64>().max(1);
+
+    let mut warnings = plan.warnings.clone();
+
+    if let Err(first_err) = run_segments_pass(ffmpeg, &plan, &segments, on_progress) {
+        if is_abort_requested() || is_cancelled_error(&first_err) {
+            return Err(EXPORT_CANCELLED_ERR.to_string());
+        }
+        if let Some(hw_codec) = plan_uses_hw_encoder(&plan) {
+            cleanup_segment_files(&plan);
+            let warn_msg = format!(
+                "硬件编码器 {hw_codec} 导出失败，已自动回退至 libx264 重试一次（原错误：{first_err}）"
+            );
+            eprintln!("[clip-server] {warn_msg}");
+            warnings.push(format!("⚠ 硬件编码器 {hw_codec} 执行失败，已自动回退至 libx264 重试。"));
+            on_progress(0, &format!("硬件编码 {hw_codec} 失败，正回退 libx264 重试"));
+
+            project.output.encode.video_codec = "libx264".into();
+            plan = clip_core::plan::build_export_plan_with_opts(
+                &project,
+                output_path,
+                &workdir_str,
+                &ffmpeg_str,
+                &info_by_source,
+                &bitrate_by_source,
+                false,
+            )?;
+            warnings.extend(plan.warnings.iter().cloned());
+            run_segments_pass(ffmpeg, &plan, &segments, on_progress)?;
+        } else {
+            return Err(first_err);
+        }
+    }
+
+    if is_abort_requested() {
+        return Err(EXPORT_CANCELLED_ERR.to_string());
+    }
 
     // Concatenation. Several segments still need the ffmpeg concat pass to
     // merge them into one file. With a single segment there is nothing to
@@ -566,16 +886,20 @@ pub fn execute_export(
         let mut content = String::new();
         for cmd in &plan.segment_commands {
             if let Some(dest) = cmd.last() {
-                content.push_str(&format!("file '{}'\n", dest.replace('\\', "/")));
+                content.push_str(&format_concat_list_entry(dest));
             }
         }
         std::fs::write(&list_path, content).map_err(|e| e.to_string())?;
     }
     on_progress(86, "正在合并片段");
-    if !rename_single_segment(&plan, output_path) {
-        run_ffmpeg_progress(ffmpeg, &plan.concat_command, 1, 86.0, 14.0, on_progress)?;
+    if !rename_single_segment(&plan, &plan.output_video) {
+        run_ffmpeg_progress(ffmpeg, &plan.concat_command, total_duration_ms, 86.0, 14.0, on_progress)?;
     } else {
         on_progress(99, "正在合并片段");
+    }
+
+    if is_abort_requested() {
+        return Err(EXPORT_CANCELLED_ERR.to_string());
     }
 
     // Write the remapped subtitle files.
@@ -600,6 +924,9 @@ pub fn execute_export(
     );
     let mut final_video = plan.output_video.clone();
     if profile.embed_subtitles {
+        if is_abort_requested() {
+            return Err(EXPORT_CANCELLED_ERR.to_string());
+        }
         let st = preview_state(&project).map_err(|e| e.to_string())?;
         if !st.srt.is_empty() {
             let embed_src = workdir.join("embed.srt");
@@ -636,10 +963,14 @@ pub fn execute_export(
                 subtitle_codec.into(),
                 embedded.clone(),
             ];
-            if run_ffmpeg_progress(ffmpeg, &cmd, 1, 99.0, 1.0, on_progress).is_ok() {
-                final_video = embedded;
-            } else {
-                warnings.push("字幕封装失败，已保留外挂字幕。".to_string());
+            match run_ffmpeg_progress(ffmpeg, &cmd, total_duration_ms, 99.0, 1.0, on_progress) {
+                Ok(()) => final_video = embedded,
+                Err(e) if is_abort_requested() || is_cancelled_error(&e) => {
+                    return Err(EXPORT_CANCELLED_ERR.to_string());
+                }
+                Err(_) => {
+                    warnings.push("字幕封装失败，已保留外挂字幕。".to_string());
+                }
             }
         }
     }
@@ -667,6 +998,24 @@ pub fn execute_export(
 /// JPEG thumbnail at `seconds` (used by the timeline scrubber).
 pub fn thumb_jpeg(ffmpeg: &Path, path: &str, seconds: f64) -> Option<Vec<u8>> {
     let secs = seconds.max(0.0);
+    let ms_bucket = (secs * 1000.0).round() as u64;
+    let cache_key = media_cache_key(path).map(|k| (k, ms_bucket));
+    if let Some(ref k) = cache_key {
+        if let Ok(mut cache) = thumb_cache().lock() {
+            if let Some(hit) = cache.get(k) {
+                return Some(hit);
+            }
+        }
+    }
+    let _permit = media_semaphore().acquire();
+    // Re-check cache after acquiring semaphore in case an identical request just finished.
+    if let Some(ref k) = cache_key {
+        if let Ok(mut cache) = thumb_cache().lock() {
+            if let Some(hit) = cache.get(k) {
+                return Some(hit);
+            }
+        }
+    }
     let out = quiet(ffmpeg)
         .args([
             "-y",
@@ -676,6 +1025,9 @@ pub fn thumb_jpeg(ffmpeg: &Path, path: &str, seconds: f64) -> Option<Vec<u8>> {
             &format!("{secs:.3}"),
             "-i",
             path,
+            "-an",
+            "-sn",
+            "-dn",
             "-frames:v",
             "1",
             "-vf",
@@ -690,6 +1042,11 @@ pub fn thumb_jpeg(ffmpeg: &Path, path: &str, seconds: f64) -> Option<Vec<u8>> {
         .output()
         .ok()?;
     if out.status.success() && !out.stdout.is_empty() {
+        if let Some(k) = cache_key {
+            if let Ok(mut cache) = thumb_cache().lock() {
+                cache.insert(k, out.stdout.clone());
+            }
+        }
         Some(out.stdout)
     } else {
         None
@@ -698,6 +1055,22 @@ pub fn thumb_jpeg(ffmpeg: &Path, path: &str, seconds: f64) -> Option<Vec<u8>> {
 
 /// Waveform preview image.
 pub fn waveform_png(ffmpeg: &Path, path: &str) -> Option<Vec<u8>> {
+    let cache_key = media_cache_key(path);
+    if let Some(ref k) = cache_key {
+        if let Ok(mut cache) = waveform_cache().lock() {
+            if let Some(hit) = cache.get(k) {
+                return Some(hit);
+            }
+        }
+    }
+    let _permit = media_semaphore().acquire();
+    if let Some(ref k) = cache_key {
+        if let Ok(mut cache) = waveform_cache().lock() {
+            if let Some(hit) = cache.get(k) {
+                return Some(hit);
+            }
+        }
+    }
     let out = quiet(ffmpeg)
         .args([
             "-y",
@@ -705,6 +1078,11 @@ pub fn waveform_png(ffmpeg: &Path, path: &str) -> Option<Vec<u8>> {
             "error",
             "-i",
             path,
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            "0:a:0?",
             "-filter_complex",
             "showwavespic=s=1600x120:colors=0x378ADD",
             "-frames:v",
@@ -719,6 +1097,11 @@ pub fn waveform_png(ffmpeg: &Path, path: &str) -> Option<Vec<u8>> {
         .output()
         .ok()?;
     if out.status.success() && !out.stdout.is_empty() {
+        if let Some(k) = cache_key {
+            if let Ok(mut cache) = waveform_cache().lock() {
+                cache.insert(k, out.stdout.clone());
+            }
+        }
         Some(out.stdout)
     } else {
         None
@@ -844,6 +1227,79 @@ mod tests {
         assert!(!ffmpeg.to_string_lossy().is_empty());
         assert!(!ffprobe.to_string_lossy().is_empty());
     }
+
+    #[test]
+    fn stderr_tail_handles_chinese_utf8_boundaries() {
+        let unit = "错误路径：D:/视频/测试文件_";
+        let repeated = unit.repeat(80);
+        assert!(repeated.len() > 1500);
+        let tail = stderr_tail(&repeated, 1500);
+        assert!(tail.len() <= 1500);
+        assert!(repeated.ends_with(tail));
+        assert!(std::str::from_utf8(tail.as_bytes()).is_ok());
+
+        // Short string returns untouched
+        assert_eq!(stderr_tail("中文短错误", 1500), "中文短错误");
+    }
+
+    #[test]
+    fn parse_progress_frac_treats_out_time_ms_as_microseconds() {
+        let f = parse_progress_frac("out_time_ms=5000000", 10_000).unwrap();
+        assert!((f - 0.5).abs() < 1e-9, "expected 0.5, got {f}");
+
+        let fu = parse_progress_frac("out_time_us=2500000", 10_000).unwrap();
+        assert!((fu - 0.25).abs() < 1e-9, "expected 0.25, got {fu}");
+
+        assert_eq!(parse_progress_frac("out_time_ms=20000000", 10_000), Some(1.0));
+        assert_eq!(parse_progress_frac("out_time_ms=-100", 10_000), None);
+        assert_eq!(parse_progress_frac("frame=42", 10_000), None);
+    }
+
+    #[test]
+    fn concat_list_entry_escapes_single_quotes_and_slashes() {
+        let entry = format_concat_list_entry(r"D:\Bob's Videos\seg_000.mp4");
+        assert_eq!(entry, "file 'D:/Bob'\\''s Videos/seg_000.mp4'\n");
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used() {
+        let mut cache = LruCache::new(2);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        assert_eq!(cache.get(&"a"), Some(1)); // touch a
+        cache.insert("c", 3); // should evict b
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"a"), Some(1));
+        assert_eq!(cache.get(&"c"), Some(3));
+    }
+
+    #[test]
+    fn execute_export_refuses_missing_output_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("clipvideo_noparent_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.mp4");
+        std::fs::write(&src, b"dummy").unwrap();
+        let mut p = Project::default();
+        p.sources.push(clip_core::model::Source {
+            id: "s1".into(),
+            path: src.to_string_lossy().to_string(),
+            duration_ms: 1000,
+            ..Default::default()
+        });
+        p.clips.push(clip_core::model::Clip {
+            id: "c1".into(),
+            source_id: "s1".into(),
+            start: clip_core::model::Boundary::at_time(0, 0),
+            end: clip_core::model::Boundary::at_time(1000, 0),
+            track_ids: vec![],
+            label: "c".into(),
+        });
+        // "just_filename.mp4" has an empty parent dir -> must NOT fall back to temp_dir()
+        let err = execute_export(&p, "just_filename.mp4", Path::new("ffmpeg"), Path::new("ffprobe"), &|_, _| {})
+            .unwrap_err();
+        assert!(err.contains("父目录"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Resolve ffmpeg/ffprobe with system-first priority:
@@ -864,12 +1320,8 @@ pub fn resolve_bins(resource_dir: &Path, ffmpeg_env: Option<&str>, ffprobe_env: 
         if let Ok(p) = which::which(name) {
             return p;
         }
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .map(PathBuf::from)
-            .ok();
-        if let Some(ref h) = home {
-            let user_bin = h.join(".clip-video").join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+        if let Some(h) = clip_home_dir() {
+            let user_bin = h.join("bin").join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
             if user_bin.exists() {
                 return user_bin;
             }

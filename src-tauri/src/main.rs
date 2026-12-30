@@ -4,11 +4,8 @@ use std::path::{Path, PathBuf};
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-fn home() -> PathBuf {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
+fn clip_home() -> PathBuf {
+    clip_server::ffmpeg::clip_home_dir().unwrap_or_else(|| PathBuf::from(".clip-video"))
 }
 
 /// Locate the bundled `web/dist/` directory (Vite build output). In
@@ -124,7 +121,7 @@ fn main() {
     }
 
     clip_server::ffmpeg::init_process_job_object();
-    let clip_home = home().join(".clip-video");
+    let clip_home = clip_home();
     clip_server::ffmpeg::cleanup_stale_workdirs(&clip_home);
     clip_server::ffmpeg::cleanup_stale_workdirs(&clip_home.join("output"));
 
@@ -161,8 +158,8 @@ fn main() {
             web_dir,
             ffmpeg_bin,
             ffprobe_bin,
-            autosave_dir: home().join(".clip-video").join("autosave"),
-            out_dir: home().join(".clip-video").join("output"),
+            autosave_dir: clip_home.join("autosave"),
+            out_dir: clip_home.join("output"),
         };
         clip_server::run_with_listener(listener, cfg).expect("error running headless server");
         return;
@@ -197,8 +194,8 @@ fn main() {
                 web_dir,
                 ffmpeg_bin,
                 ffprobe_bin,
-                autosave_dir: home().join(".clip-video").join("autosave"),
-                out_dir: home().join(".clip-video").join("output"),
+                autosave_dir: clip_home.join("autosave"),
+                out_dir: clip_home.join("output"),
             };
             std::thread::spawn(move || {
                 let _ = clip_server::run_with_listener(listener, cfg);

@@ -95,6 +95,46 @@ fn compatible_profile(profile: &str, pix_fmt: &str) -> Option<String> {
     }
 }
 
+pub fn is_hw_encoder(codec: &str) -> bool {
+    matches!(codec, "h264_nvenc" | "h264_amf" | "h264_qsv")
+}
+
+pub fn is_hw_compatible_pix_fmt(pix_fmt: &str) -> bool {
+    let pf = pix_fmt.trim().to_ascii_lowercase();
+    pf.is_empty() || pf == "yuv420p" || pf == "nv12"
+}
+
+fn codecs_match_container(ext: &str, vcodec: Option<&str>, acodec: Option<&str>) -> bool {
+    let Some(vc) = vcodec.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let ac = acodec.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    match ext {
+        "mp4" | "m4v" | "mov" => {
+            let v_ok = matches!(vc.as_str(), "h264" | "avc1" | "hevc" | "h265");
+            let a_ok = match ac.as_deref() {
+                None => true,
+                Some("aac" | "mp3" | "ac3" | "eac3" | "alac") => true,
+                _ => false,
+            };
+            v_ok && a_ok
+        }
+        "mkv" => {
+            let v_ok = matches!(
+                vc.as_str(),
+                "h264" | "avc1" | "hevc" | "h265" | "vp9" | "av1" | "av01" | "mpeg4" | "mpeg2video"
+            );
+            let a_ok = match ac.as_deref() {
+                None => true,
+                Some("aac" | "opus" | "vorbis" | "mp3" | "ac3" | "eac3" | "flac" | "pcm_s16le" | "pcm_s24le") => true,
+                _ => false,
+            };
+            v_ok && a_ok
+        }
+        _ => false,
+    }
+}
+
 /// Build the full export plan. `info_by_source`/`bitrate_by_source` are keyed by
 /// source id and pre-populated by the command layer via ffprobe.
 #[allow(clippy::too_many_arguments)]
@@ -105,6 +145,28 @@ pub fn build_export_plan(
     ffmpeg_bin: &str,
     info_by_source: &HashMap<String, EncodeParams>,
     bitrate_by_source: &HashMap<String, (i64, i64)>,
+) -> Result<ExportPlan, String> {
+    build_export_plan_with_opts(
+        project,
+        output_path,
+        workdir,
+        ffmpeg_bin,
+        info_by_source,
+        bitrate_by_source,
+        false,
+    )
+}
+
+/// Build the full export plan with optional capability flags (e.g. `nvenc_aq`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_export_plan_with_opts(
+    project: &Project,
+    output_path: &str,
+    workdir: &str,
+    ffmpeg_bin: &str,
+    info_by_source: &HashMap<String, EncodeParams>,
+    bitrate_by_source: &HashMap<String, (i64, i64)>,
+    nvenc_aq: bool,
 ) -> Result<ExportPlan, String> {
     if project.clips.is_empty() {
         return Err("没有可导出的片段".to_string());
@@ -168,17 +230,9 @@ pub fn build_export_plan(
         let _ = first;
     }
 
-    let hw_encoder_name = match cfg.video_codec.as_str() {
-        "h264_nvenc" => Some("NVIDIA NVENC"),
-        "h264_amf" => Some("AMD AMF"),
-        "h264_qsv" => Some("Intel QSV"),
-        _ => None,
-    };
-    if let Some(name) = hw_encoder_name {
-        warnings.push(format!("⚡ 已启用 {} 硬件加速极速转码", name));
-    }
-
+    let mut used_hw_encoders: Vec<String> = Vec::new();
     let mut segment_commands: Vec<Vec<String>> = Vec::new();
+    let mut segment_exts: Vec<String> = Vec::new();
     let total = segments.len();
 
     for (i, seg) in segments.iter().enumerate() {
@@ -218,6 +272,67 @@ pub fn build_export_plan(
                         },
                     }
                 });
+            let has_source_info = info_by_source.contains_key(&source.id);
+            let no_filter_or_override = cfg.width == 0
+                && cfg.height == 0
+                && cfg.scale_mode.is_empty()
+                && cfg.fps.is_empty()
+                && cfg.pix_fmt.is_empty()
+                && cfg.profile.is_empty()
+                && cfg.level.is_empty()
+                && cfg.gop == 0
+                && cfg.bframes < 0
+                && cfg.audio_codec != "none"
+                && cfg.sample_rate == 0
+                && cfg.channels == 0
+                && cfg.audio_profile.is_empty();
+            let no_rate_reencode = cfg.maxrate_kbps == 0
+                && cfg.video_kbps == 0
+                && cfg.bufsize_kbps == 0
+                && cfg.rate_control != "bitrate";
+            let is_full_zero_trim = total == 1
+                && seg.in_ms == 0
+                && source.duration_ms > 0
+                && seg.out_ms >= source.duration_ms;
+            let can_passthrough_copy = is_full_zero_trim
+                && project.output.profile_mode == crate::presets::PROFILE_SOURCE
+                && has_source_info
+                && no_filter_or_override
+                && no_rate_reencode
+                && codecs_match_container(
+                    &ext,
+                    info.video.codec.as_deref(),
+                    info.audio.codec.as_deref(),
+                );
+
+            let container_flags = if cfg.faststart && ["mp4", "m4v", "mov"].contains(&ext.as_str()) {
+                vec!["-movflags".into(), "+faststart".into()]
+            } else {
+                vec![]
+            };
+
+            if can_passthrough_copy {
+                warnings.push(
+                    "ℹ 精准模式检测到完整零裁剪原画源片（profile=source，编码与容器兼容），已启用无损直通 -c copy（零画质损失）。".to_string(),
+                );
+                cmd.push("-i".into());
+                cmd.push(source.path.clone());
+                cmd.push("-map".into());
+                cmd.push("0:v:0".into());
+                cmd.push("-map".into());
+                cmd.push("0:a:0?".into());
+                cmd.push("-c".into());
+                cmd.push("copy".into());
+                cmd.extend(container_flags);
+                cmd.push("-progress".into());
+                cmd.push("pipe:1".into());
+                cmd.push("-nostats".into());
+                cmd.push(destination.clone());
+                segment_exts.push(ext);
+                segment_commands.push(cmd);
+                continue;
+            }
+
             let v = Some(&info.video);
             let a = Some(&info.audio);
             let mut resolved: HashMap<String, String> = HashMap::new();
@@ -298,20 +413,46 @@ pub fn build_export_plan(
                 resolved.insert("scale".into(), scale_expr);
             }
 
-            let encoder = if cfg.video_codec == "libx264"
+            let requested_encoder = if cfg.video_codec == "libx264"
                 || cfg.video_codec == "libx265"
-                || cfg.video_codec == "h264_nvenc"
-                || cfg.video_codec == "h264_amf"
-                || cfg.video_codec == "h264_qsv"
+                || is_hw_encoder(&cfg.video_codec)
             {
                 cfg.video_codec.clone()
             } else {
                 "libx264".into()
             };
+            let out_pix_fmt = resolved.get("pix_fmt").map(|s| s.as_str()).unwrap_or("");
+            let encoder = if is_hw_encoder(&requested_encoder) && !is_hw_compatible_pix_fmt(out_pix_fmt) {
+                warnings.push(format!(
+                    "输出像素格式 {} 不受硬件编码器 {}（仅支持 8-bit yuv420p/nv12）支持，已自动改用 libx264。",
+                    out_pix_fmt, requested_encoder
+                ));
+                "libx264".to_string()
+            } else {
+                requested_encoder
+            };
+            if is_hw_encoder(&encoder) && !used_hw_encoders.contains(&encoder) {
+                let hw_encoder_name = match encoder.as_str() {
+                    "h264_nvenc" => "NVIDIA NVENC",
+                    "h264_amf" => "AMD AMF",
+                    "h264_qsv" => "Intel QSV",
+                    _ => encoder.as_str(),
+                };
+                warnings.push(format!("⚡ 已启用 {} 硬件加速极速转码", hw_encoder_name));
+                used_hw_encoders.push(encoder.clone());
+            }
             let mut video_options: Vec<String> = vec!["-c:v".into(), encoder.clone()];
             if encoder == "h264_nvenc" {
                 video_options.push("-preset".into());
                 video_options.push("p5".into());
+                if nvenc_aq {
+                    video_options.push("-spatial-aq".into());
+                    video_options.push("1".into());
+                    video_options.push("-temporal-aq".into());
+                    video_options.push("1".into());
+                    video_options.push("-rc-lookahead".into());
+                    video_options.push("20".into());
+                }
             } else if encoder == "h264_amf" {
                 video_options.push("-quality".into());
                 video_options.push("quality".into());
@@ -561,6 +702,7 @@ pub fn build_export_plan(
         }
 
         let _ = total;
+        segment_exts.push(ext);
         segment_commands.push(cmd);
     }
 
@@ -583,9 +725,13 @@ pub fn build_export_plan(
         || output_path.to_lowercase().ends_with(".mov");
     let faststart = if is_mp4 { vec!["-movflags".into(), "+faststart".into()] } else { vec![] };
     if segment_commands.len() == 1 {
+        let seg_ext = segment_exts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| if !container.is_empty() { container.clone() } else { "mp4".into() });
         concat.extend(vec![
             "-i".into(),
-            format!("{}/seg_000.{}", workdir, if !container.is_empty() { container.clone() } else { "mp4".into() }),
+            format!("{}/seg_000.{}", workdir, seg_ext),
             "-c".into(),
             "copy".into(),
         ]);
@@ -593,16 +739,6 @@ pub fn build_export_plan(
         concat.push(output_path.clone());
     } else {
         let list_path = format!("{}/_concat_list.txt", workdir);
-        let mut list_content = String::new();
-        for (i, _) in segment_commands.iter().enumerate() {
-            let ext = if !container.is_empty() {
-                container.clone()
-            } else {
-                "mp4".to_string()
-            };
-            let p = format!("{}/seg_{:03}.{}", workdir, i, ext).replace('\\', "/");
-            list_content.push_str(&format!("file '{}'\n", p));
-        }
         // The list is written by the command layer; plan records its path.
         concat.extend(vec![
             "-f".into(),
@@ -1034,5 +1170,93 @@ mod tests {
         assert_eq!(value_after(cmd_qsv, "-preset"), "medium");
         assert_eq!(value_after(cmd_qsv, "-global_quality"), "28");
         assert!(plan_qsv.warnings.iter().any(|w| w.contains("Intel QSV")));
+    }
+
+    #[test]
+    fn hw_encoder_falls_back_to_libx264_for_non_8bit_pix_fmt() {
+        for pf in ["yuv420p10le", "yuv422p", "yuv444p"] {
+            let mut p = project();
+            p.output.profile_mode = "custom".into();
+            p.output.encode.video_codec = "h264_nvenc".into();
+            let mut infos = HashMap::new();
+            infos.insert("s1".into(), info_with(Some("high"), pf));
+            let plan = build_export_plan(&p, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+            let cmd = &plan.segment_commands[0];
+            assert_eq!(value_after(cmd, "-c:v"), "libx264", "pix_fmt {pf} must stay on libx264: {cmd:?}");
+            assert!(!plan.warnings.iter().any(|w| w.contains("已启用 NVIDIA NVENC")));
+            assert!(plan.warnings.iter().any(|w| w.contains("已自动改用 libx264")));
+        }
+    }
+
+    #[test]
+    fn builtin_720p_respects_explicit_libx264_and_nvenc_aq_flag() {
+        let mut p = project();
+        p.output.profile_mode = "builtin_720p".into();
+        p.output.encode.video_codec = "libx264".into();
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let plan = build_export_plan(&p, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+        assert_eq!(value_after(&plan.segment_commands[0], "-c:v"), "libx264");
+
+        let mut p_nv = project();
+        p_nv.output.profile_mode = "custom".into();
+        p_nv.output.encode.video_codec = "h264_nvenc".into();
+        let plan_no_aq = build_export_plan_with_opts(&p_nv, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new(), false).unwrap();
+        assert!(!plan_no_aq.segment_commands[0].contains(&"-spatial-aq".to_string()));
+        let plan_aq = build_export_plan_with_opts(&p_nv, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new(), true).unwrap();
+        assert_eq!(value_after(&plan_aq.segment_commands[0], "-spatial-aq"), "1");
+        assert_eq!(value_after(&plan_aq.segment_commands[0], "-temporal-aq"), "1");
+        assert_eq!(value_after(&plan_aq.segment_commands[0], "-rc-lookahead"), "20");
+    }
+
+    #[test]
+    fn single_segment_lossless_mkv_concat_reuses_ext() {
+        let mut p = project();
+        p.output.mode = ExportMode::Lossless;
+        p.sources[0].path = "D:/videos/x.mkv".into();
+        let infos = HashMap::new();
+        let plan = build_export_plan(&p, "D:/out/clip.mkv", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+        let seg_dest = plan.segment_commands[0].last().unwrap().clone();
+        assert!(seg_dest.ends_with("seg_000.mkv"), "unexpected seg dest: {seg_dest}");
+        assert_eq!(value_after(&plan.concat_command, "-i"), seg_dest);
+    }
+
+    #[test]
+    fn precise_full_video_zero_crop_passthrough_vs_trimmed_reencode() {
+        // Full video, in_ms == 0, out_ms >= duration_ms, profile_mode == "source" -> -c copy
+        let mut p_full = project();
+        p_full.output.profile_mode = "source".into();
+        p_full.sources[0].duration_ms = 10_000;
+        p_full.clips[0].start = crate::model::Boundary::at_time(0, 0);
+        p_full.clips[0].end = crate::model::Boundary::at_time(10_000, 0);
+        let mut infos = HashMap::new();
+        infos.insert("s1".into(), info());
+        let plan_full = build_export_plan(&p_full, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+        let cmd_full = &plan_full.segment_commands[0];
+        assert_eq!(value_after(cmd_full, "-c"), "copy", "full zero-crop source should use -c copy: {cmd_full:?}");
+        assert!(!cmd_full.contains(&"-ss".to_string()));
+        assert!(!cmd_full.contains(&"libx264".to_string()));
+
+        // Incompatible codec for mp4 (AV1/Opus) must NOT -c copy into mp4
+        let mut infos_av1 = HashMap::new();
+        infos_av1.insert("s1".into(), av1_info());
+        let plan_av1 = build_export_plan(&p_full, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos_av1, &HashMap::new()).unwrap();
+        assert!(plan_av1.segment_commands[0].contains(&"libx264".to_string()));
+
+        // Trimmed (in_ms > 0) MUST re-encode with libx264, never -c copy
+        let mut p_trim = p_full.clone();
+        p_trim.clips[0].start = crate::model::Boundary::at_time(1_000, 0);
+        let plan_trim = build_export_plan(&p_trim, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+        let cmd_trim = &plan_trim.segment_commands[0];
+        assert!(cmd_trim.contains(&"libx264".to_string()), "in_ms > 0 must re-encode: {cmd_trim:?}");
+        assert!(!cmd_trim.contains(&"-c".to_string()) || value_after(cmd_trim, "-c:v") == "libx264");
+
+        // Multi-segment MUST re-encode
+        let mut p_multi = p_full.clone();
+        let mut c2 = p_multi.clips[0].clone();
+        c2.id = "c2".into();
+        p_multi.clips.push(c2);
+        let plan_multi = build_export_plan(&p_multi, "D:/out/clip.mp4", "D:/tmp/work", "ffmpeg", &infos, &HashMap::new()).unwrap();
+        assert!(plan_multi.segment_commands[0].contains(&"libx264".to_string()));
     }
 }
