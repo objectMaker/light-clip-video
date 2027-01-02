@@ -544,14 +544,25 @@ pub fn build_export_plan_with_opts(
                 video_options.push("-b:v".into());
                 video_options.push("0".into());
             } else if encoder == "h264_amf" {
-                video_options.push("-rc".into());
-                video_options.push("cqp".into());
-                video_options.push("-qp_i".into());
-                video_options.push(rate.crf.to_string());
-                video_options.push("-qp_p".into());
-                video_options.push(rate.crf.to_string());
-                video_options.push("-b:v".into());
-                video_options.push("0".into());
+                if let Some(cap) = rate.maxrate_kbps {
+                    // AMD AMF 的 -rc cqp 会直接忽略 -maxrate/-bufsize 导致体积失控；
+                    // 存在峰值上限时改用 vbr_peak 并同时传入 -b:v 与 -maxrate/-bufsize，
+                    // 严格保证 target <= cap，避免低码率上限时 TargetBitrate > PeakBitrate 倒挂。
+                    let target = ((cap as f64 * 0.82).round() as i64).clamp(1, cap.max(1));
+                    video_options.push("-rc".into());
+                    video_options.push("vbr_peak".into());
+                    video_options.push("-b:v".into());
+                    video_options.push(format!("{}k", target));
+                } else {
+                    video_options.push("-rc".into());
+                    video_options.push("cqp".into());
+                    video_options.push("-qp_i".into());
+                    video_options.push(rate.crf.to_string());
+                    video_options.push("-qp_p".into());
+                    video_options.push(rate.crf.to_string());
+                    video_options.push("-b:v".into());
+                    video_options.push("0".into());
+                }
             } else if encoder == "h264_qsv" {
                 video_options.push("-global_quality".into());
                 video_options.push(rate.crf.to_string());
@@ -1156,6 +1167,34 @@ mod tests {
         assert_eq!(value_after(cmd_amf, "-qp_i"), "27");
         assert_eq!(value_after(cmd_amf, "-qp_p"), "27");
         assert!(plan_amf.warnings.iter().any(|w| w.contains("AMD AMF")));
+
+        // 2b. AMD AMF (capped VBR peak: T1 1100k)
+        let mut p_amf_t1 = project();
+        p_amf_t1.output.profile_mode = "builtin_720p_t1".into();
+        p_amf_t1.output.encode.video_codec = "h264_amf".into();
+        let plan_amf_t1 = build_export_plan(&p_amf_t1, "out.mp4", "tmp", "ffmpeg", &infos, &rates).unwrap();
+        let cmd_amf_t1 = &plan_amf_t1.segment_commands[0];
+        assert_eq!(value_after(cmd_amf_t1, "-c:v"), "h264_amf");
+        assert_eq!(value_after(cmd_amf_t1, "-rc"), "vbr_peak");
+        assert_eq!(value_after(cmd_amf_t1, "-b:v"), "902k");
+        assert_eq!(value_after(cmd_amf_t1, "-maxrate"), "1100k");
+        assert_eq!(value_after(cmd_amf_t1, "-bufsize"), "2200k");
+        assert!(!cmd_amf_t1.iter().any(|a| a == "-qp_i" || a == "-qp_p" || a == "cqp"));
+
+        // 2c. AMD AMF (low cap < 350: target must never exceed maxrate)
+        let mut p_amf_low = project();
+        p_amf_low.output.profile_mode = "custom".into();
+        p_amf_low.output.match_source_bitrate = false;
+        p_amf_low.output.encode.rate_control = "crf".into();
+        p_amf_low.output.encode.video_codec = "h264_amf".into();
+        p_amf_low.output.encode.crf = 28;
+        p_amf_low.output.encode.maxrate_kbps = 250;
+        let plan_amf_low = build_export_plan(&p_amf_low, "out.mp4", "tmp", "ffmpeg", &infos, &rates).unwrap();
+        let cmd_amf_low = &plan_amf_low.segment_commands[0];
+        assert_eq!(value_after(cmd_amf_low, "-rc"), "vbr_peak");
+        assert_eq!(value_after(cmd_amf_low, "-maxrate"), "250k");
+        let bv_low: i64 = value_after(cmd_amf_low, "-b:v").trim_end_matches('k').parse().unwrap();
+        assert!(bv_low <= 250, "expected -b:v <= 250k, got {}k", bv_low);
 
         // 3. Intel QSV (CRF mode)
         let mut p_qsv = project();
